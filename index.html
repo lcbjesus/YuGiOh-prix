@@ -79,6 +79,43 @@
   h3 { font-size: 14px; color: var(--muted); margin: 14px 0 8px; font-weight: 600; }
   details { margin-top: 12px; color: var(--muted); font-size: 13px; }
   pre { white-space: pre-wrap; word-break: break-word; background: var(--panel); padding: 8px; border-radius: 8px; }
+  /* carte en 3D */
+  .stage { display: flex; justify-content: center; padding: 6px 0 2px; touch-action: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .slot { perspective: 900px; }
+  .float { transform-style: preserve-3d; animation: flotte 7s ease-in-out infinite; }
+  .stage.drag .float { animation: none; }
+  @keyframes flotte { 0%, 100% { transform: rotateY(-10deg) rotateX(3deg); } 50% { transform: rotateY(10deg) rotateX(-3deg); } }
+  @media (prefers-reduced-motion: reduce) { .float { animation: none; } }
+  .card3d { position: relative; width: min(66vw, 270px); aspect-ratio: 421 / 614; border-radius: 4% / 2.8%;
+    transform-style: preserve-3d; transition: transform .4s ease-out; background: #222;
+    box-shadow: 0 18px 38px rgba(0,0,0,.65); --on: .55; }
+  .stage.drag .card3d { transition: none; }
+  .card3d img { width: 100%; height: 100%; display: block; border-radius: inherit; pointer-events: none; }
+  .shine { position: absolute; inset: 0; border-radius: inherit; pointer-events: none; mix-blend-mode: color-dodge;
+    opacity: calc(var(--shine, .5) * var(--on)); transition: opacity .3s;
+    background:
+      radial-gradient(circle at var(--mx, 50%) var(--my, 28%), rgba(255,255,255,.7) 0%, rgba(255,255,255,0) 42%),
+      linear-gradient(115deg, rgba(255,0,128,0) 18%, rgba(255,0,128,.45) 36%, rgba(0,200,255,.45) 50%,
+        rgba(255,230,0,.4) 64%, rgba(255,230,0,0) 82%);
+    background-size: 100% 100%, 240% 240%; background-position: 0 0, var(--bx, 50%) var(--by, 50%); }
+  .hint { text-align: center; color: var(--muted); font-size: 13px; margin: 6px 0 4px; }
+  .lien { background: none; border: 0; color: var(--accent); font-size: 13px; padding: 4px 2px; text-decoration: underline; }
+  .desc { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+    font-size: 15px; line-height: 1.5; margin-top: 8px; }
+  .desc .meta { color: var(--accent); font-size: 13px; margin-bottom: 6px; }
+  .versions { display: grid; gap: 6px; max-height: 270px; overflow: auto; }
+  .ver { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; text-align: left;
+    padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel);
+    color: var(--text); font-size: 14px; }
+  .ver.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .vcode { font-weight: 600; } .vrar { color: var(--muted); } .vprix { font-weight: 600; }
+  .qty.center { justify-content: center; margin-top: 14px; }
+  #zoom { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.95); }
+  #zoom[hidden] { display: none; }
+  #zoom .close { position: absolute; top: 12px; right: 12px; z-index: 2; }
+  .zoombox { height: 100%; overflow: auto; -webkit-overflow-scrolling: touch; }
+  .zoombox img { width: min(170vw, 900px); max-width: none; display: block; margin: 0 auto; }
 </style>
 </head>
 <body>
@@ -110,6 +147,7 @@
 </main>
 
 <div id="sheet"><div class="panel" id="panel"></div></div>
+<div id="zoom" hidden><button class="close" id="zoom-x" aria-label="Fermer">✕</button><div class="zoombox" id="zoombox"></div></div>
 
 <script>
 // ───────────── Réglages ─────────────
@@ -126,6 +164,8 @@ const SOURCES = [
 // NB : les images viennent du site YGOPRODeck (pratique pour un test perso ;
 // pour une vraie appli publique il faudra les stocker nous-mêmes).
 const IMG = id => `https://images.ygoprodeck.com/images/cards_small/${id}.jpg`;
+const IMG_GRAND = id => `https://images.ygoprodeck.com/images/cards/${id}.jpg`;
+const API_CARTES = new URLSearchParams(location.search).get("api") || "https://db.ygoprodeck.com/api/v7/cardinfo.php";
 
 // ───────────── Outils ─────────────
 const $ = s => document.querySelector(s);
@@ -174,7 +214,8 @@ async function charger() {
     const fr = (r[5] || "").trim();
     const c = { id: r[0], en: r[1], fr, name: fr || r[1],
       key: norm(r[1] + " " + fr), p: [num(r[2]), num(r[3]), num(r[4])],
-      noms: [...new Set([r[1], fr].filter(Boolean).map(simple))] };
+      noms: [...new Set([r[1], fr].filter(Boolean).map(simple))],
+      vraw: r[7] || "" };   // r[7] = versions : "LOB-EN005~UR~85.20 SDY-006~C~0.30" (code~rareté~prix en $)
     cards.push(c); byId.set(c.id, c);
     // r[6] = codes de set sans la langue (ex. "LOB-5 SDY-6"), pour le scanner
     for (const k of (r[6] || "").split(" ").filter(Boolean)) {
@@ -194,28 +235,41 @@ async function charger() {
 }
 
 // ───────────── Collection (enregistrée sur le téléphone) ─────────────
+// Clé d'une ligne : "46986414" (carte, version non précisée)
+//              ou "46986414|LOB-EN005~UR" (version précise : code de set ~ rareté)
 let coll = {};
 try { coll = JSON.parse(localStorage.getItem("ygo_coll") || "{}"); } catch (e) {}
 const saveColl = () => { try { localStorage.setItem("ygo_coll", JSON.stringify(coll)); } catch (e) {} };
-function setQty(id, n) {
-  if (n <= 0) delete coll[id]; else coll[id] = n;
-  saveColl(); refresh();
+const decoupe = k => { const i = k.indexOf("|"); return i < 0 ? { id: k, ver: "" } : { id: k.slice(0, i), ver: k.slice(i + 1) }; };
+const cleColl = (id, ver) => ver ? id + "|" + ver : id;
+const qteCarte = id => Object.entries(coll).reduce((n, [k, q]) => n + (decoupe(k).id === id ? q : 0), 0);
+function setQty(cle, n) { if (n <= 0) delete coll[cle]; else coll[cle] = n; saveColl(); refresh(); }
+
+// ───────────── Versions d'une carte (code de set + rareté + prix) ─────────────
+const RARETES = { C: "Commune", NR: "Normal Rare", R: "Rare", SR: "Super Rare", UR: "Ultra Rare", ScR: "Secrète Rare",
+  UtR: "Ultimate Rare", GR: "Ghost Rare", GUR: "Gold Ultra Rare", GScR: "Gold Secret Rare", PScR: "Prismatic Secret Rare",
+  CR: "Collector's Rare", SFR: "Starfoil Rare", SHR: "Shatterfoil Rare", MSR: "Mosaic Rare", PG: "Premium Gold Rare" };
+const nomRarete = rc => RARETES[rc] ? `${RARETES[rc]} (${rc})` : (rc || "rareté ?").replace(/_/g, " ");
+// intensité de l'effet brillant (visuel approximatif, la même image sert pour toutes les versions)
+const brillance = rc => (rc === "C" || rc === "NR" || rc === "") ? 0 : rc === "R" ? 0.35 : 0.9;
+function versionsDe(c) {
+  if (!c.versions) c.versions = c.vraw.split(" ").filter(Boolean).map(s => {
+    const [code, rc = "", prix] = s.split("~");
+    return { code, rc, prix: num(prix), ver: code + "~" + rc };
+  });
+  return c.versions;
 }
+const versionDe = (c, ver) => ver ? versionsDe(c).find(v => v.ver === ver) || null : null;
+const libelleVersion = v => `${v.code} · ${nomRarete(v.rc)}`;
 
 // ───────────── Affichage : recherche ─────────────
-function ligneCarte(c, mode) {
-  const q = coll[c.id] || 0;
-  const droite = mode === "coll"
-    ? `<div class="qty"><button data-m="${c.id}">−</button><b>${q}</b><button data-p="${c.id}">+</button></div>`
-    : `<button class="add" data-p="${c.id}" aria-label="Ajouter">${q ? q : "+"}</button>`;
-  const prix = mode === "coll" && c.p[0] != null
-    ? `${money(c.p[0], "€")} × ${q} = <b>${money(c.p[0] * q, "€")}</b>`
-    : money(c.p[0], "€") + " (Cardmarket)";
+function ligneCarte(c) {
+  const q = qteCarte(c.id);
   return `<div class="row">
     <img src="${IMG(c.id)}" loading="lazy" alt="" onerror="this.style.visibility='hidden'" data-o="${c.id}">
     <div class="info" data-o="${c.id}"><div class="name">${esc(c.name)}</div>
-      ${c.fr ? `<div class="sub">${esc(c.en)}</div>` : ""}<div class="price">${prix}</div></div>
-    ${droite}</div>`;
+      ${c.fr ? `<div class="sub">${esc(c.en)}</div>` : ""}<div class="price">${money(c.p[0], "€")} (Cardmarket)</div></div>
+    <button class="add" data-p="${c.id}" aria-label="Ajouter">${q ? q : "+"}</button></div>`;
 }
 
 function chercher() {
@@ -234,23 +288,41 @@ function chercher() {
 }
 
 // ───────────── Affichage : collection ─────────────
+function ligneColl(cle) {
+  const { id, ver } = decoupe(cle), c = byId.get(id), q = coll[cle], v = versionDe(c, ver);
+  const u = v && v.prix > 0 ? { p: v.prix, m: "$" } : { p: c.p[0], m: "€" };
+  const prix = u.p != null ? `${money(u.p, u.m)} × ${q} = <b>${money(u.p * q, u.m)}</b>` : "prix inconnu";
+  return `<div class="row">
+    <img src="${IMG(c.id)}" loading="lazy" alt="" onerror="this.style.visibility='hidden'" data-o="${id}" data-v="${esc(ver)}">
+    <div class="info" data-o="${id}" data-v="${esc(ver)}"><div class="name">${esc(c.name)}</div>
+      <div class="sub">${v ? esc(libelleVersion(v)) : "Version non précisée"}</div><div class="price">${prix}</div></div>
+    <div class="qty"><button data-m="${esc(cle)}">−</button><b>${q}</b><button data-p="${esc(cle)}">+</button></div></div>`;
+}
+
 function afficherCollection() {
-  const ids = Object.keys(coll).filter(id => byId.has(id));
+  const cles = Object.keys(coll).filter(k => byId.has(decoupe(k).id));
   const zone = $("#view-coll");
-  if (!ids.length) {
+  if (!cles.length) {
     zone.innerHTML = '<div class="empty">Ta collection est vide.<br>Cherche une carte et appuie sur « + ».</div>';
     return;
   }
-  let total = 0, nb = 0;
-  for (const id of ids) { nb += coll[id]; total += (byId.get(id).p[0] || 0) * coll[id]; }
-  const triees = ids.map(id => byId.get(id)).sort((a, b) => a.name.localeCompare(b.name));
-  zone.innerHTML = `<div class="total">${nb} carte${nb > 1 ? "s" : ""} · ${ids.length} différente${ids.length > 1 ? "s" : ""}<br>
-    Valeur estimée : <b>${money(total, "€")}</b><div class="note">Prix Cardmarket du jour, la version la moins chère de chaque carte.</div></div>`
-    + triees.map(c => ligneCarte(c, "coll")).join("");
+  let nb = 0, eur = 0, usd = 0;
+  for (const k of cles) {
+    const { id, ver } = decoupe(k), c = byId.get(id), v = versionDe(c, ver);
+    nb += coll[k];
+    if (v && v.prix > 0) usd += v.prix * coll[k]; else eur += (c.p[0] || 0) * coll[k];
+  }
+  const triees = cles.sort((a, b) => byId.get(decoupe(a).id).name.localeCompare(byId.get(decoupe(b).id).name) || a.localeCompare(b));
+  zone.innerHTML = `<div class="total">${nb} carte${nb > 1 ? "s" : ""} · ${cles.length} ligne${cles.length > 1 ? "s" : ""}<br>
+    Valeur estimée : <b>${money(eur, "€")}</b>${usd > 0 ? ` + <b>${money(usd, "$")}</b>` : ""}
+    <div class="note">€ : cartes sans version précisée, au prix Cardmarket le plus bas.${usd > 0
+      ? " $ : versions choisies, au prix par version (TCGplayer). Les deux ne s'additionnent pas." : ""}</div></div>`
+    + triees.map(ligneColl).join("");
 }
 
-// ───────────── Fiche d'une carte + courbe ─────────────
-let ouverte = null, sourceIdx = 0;
+// ───────────── Fiche d'une carte : 3D, texte, versions, courbe ─────────────
+let ouverte = null, sourceIdx = 0, versionSel = "";
+const descCache = new Map();
 
 function serie(id, s) {
   const pts = [];
@@ -288,27 +360,123 @@ function courbe(id, s) {
   return svg + msg;
 }
 
-function ouvrir(id) { ouverte = id; sourceIdx = 0; dessinerFiche(); $("#sheet").classList.add("open"); }
-function fermer() { ouverte = null; $("#sheet").classList.remove("open"); }
+function versionParDefaut(id) {
+  const vs = versionsDe(byId.get(id));
+  // carte scannée : on présélectionne la version dont le code a été lu
+  if (onglet === "scan" && dernierScan && dernierScan.codes)
+    for (const k of dernierScan.codes) {
+      const m = vs.filter(v => cleSet(v.code) === k);
+      if (m.length === 1) return m[0].ver;
+    }
+  const possedees = Object.keys(coll).filter(k => decoupe(k).id === id && decoupe(k).ver);
+  return possedees.length === 1 ? decoupe(possedees[0]).ver : "";
+}
+function ouvrir(id, ver) {
+  ouverte = id; sourceIdx = 0;
+  versionSel = ver === undefined ? versionParDefaut(id) : ver;
+  dessinerFiche(); $("#sheet").classList.add("open");
+}
+function fermer() { ouverte = null; $("#sheet").classList.remove("open"); fermerZoom(); }
+
+function ouvrirZoom() {
+  if (!ouverte) return;
+  $("#zoombox").innerHTML = `<img src="${IMG_GRAND(ouverte)}" alt="">`;
+  $("#zoom").hidden = false;
+  const img = $("#zoombox img"), centrer = () => { $("#zoombox").scrollLeft = ($("#zoombox").scrollWidth - $("#zoombox").clientWidth) / 2; };
+  img.addEventListener("load", centrer); centrer();
+}
+function fermerZoom() { $("#zoom").hidden = true; $("#zoombox").innerHTML = ""; }
+
+// Texte de la carte, demandé à l'API au moment de l'ouvrir (en français si possible)
+async function chargerDescription(id) {
+  if (descCache.has(id)) return descCache.get(id);
+  for (const langue of ["fr", ""]) {
+    try {
+      const r = await fetch(`${API_CARTES}?id=${id}${langue ? "&language=" + langue : ""}`);
+      if (!r.ok) continue;
+      const d = ((await r.json()).data || [])[0];
+      if (d && d.desc) { descCache.set(id, { ...d, langue: langue || "en" }); return descCache.get(id); }
+    } catch (e) { /* hors connexion, ou API non joignable depuis le navigateur */ }
+  }
+  return null;
+}
+function htmlDesc(d) {
+  const meta = [d.humanReadableCardType || d.type, d.race, d.attribute,
+    d.linkval ? "Lien " + d.linkval : d.level ? "Niveau " + d.level : "",
+    d.scale != null ? "Échelle " + d.scale : "",
+    d.atk != null ? "ATK " + d.atk : "", d.def != null ? "DEF " + d.def : ""].filter(Boolean).join(" · ");
+  return `<div class="meta">${esc(meta)}</div>${esc(d.desc).replace(/\r?\n/g, "<br>")}`;
+}
+function remplirDescription(id) {
+  const montrer = d => {
+    if (ouverte !== id || !$("#desc")) return;
+    $("#desc").innerHTML = d ? htmlDesc(d)
+      : '<div class="note">Texte indisponible pour l\'instant (connexion ?). Touche « Agrandir pour lire » pour lire la carte.</div>';
+  };
+  if (descCache.has(id)) return montrer(descCache.get(id));
+  $("#desc").innerHTML = '<div class="note">Chargement du texte de la carte…</div>';
+  chargerDescription(id).then(montrer);
+}
+
+// Carte inclinable : au doigt (ou à la souris), avec reflet brillant qui suit
+function lier3D() {
+  const st = $("#stage"), c = $("#card3d"), slot = $("#slot");
+  if (!st || !c) return;
+  const poser = e => {
+    const r = slot.getBoundingClientRect();
+    const px = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    const py = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    c.style.transform = `rotateY(${(px - 0.5) * 55}deg) rotateX(${(0.5 - py) * 55}deg)`;
+    for (const [n, v] of [["--mx", px], ["--my", py], ["--bx", px], ["--by", py]]) c.style.setProperty(n, (v * 100) + "%");
+    c.style.setProperty("--on", 1);
+  };
+  const fin = () => { st.classList.remove("drag"); c.style.transform = ""; c.style.setProperty("--on", 0.55); };
+  st.addEventListener("pointerdown", e => { st.classList.add("drag"); try { st.setPointerCapture(e.pointerId); } catch (x) {} poser(e); });
+  st.addEventListener("pointermove", e => { if (st.classList.contains("drag") || e.pointerType === "mouse") { st.classList.add("drag"); poser(e); } });
+  st.addEventListener("pointerup", fin); st.addEventListener("pointercancel", fin); st.addEventListener("pointerleave", fin);
+}
 
 function dessinerFiche() {
   const c = byId.get(ouverte); if (!c) return;
-  const q = coll[c.id] || 0;
-  $("#panel").innerHTML = `
-    <button class="close" id="x" aria-label="Fermer">✕</button>
-    <div class="top">
-      <img src="${IMG(c.id)}" alt="" onerror="this.style.visibility='hidden'">
-      <div><h2>${esc(c.name)}</h2>${c.fr ? `<div class="note" style="margin:-2px 0 6px">${esc(c.en)}</div>` : ""}
-        <div class="prices">${SOURCES.map((s, i) =>
-          `<div>${s.label} : <b>${money(c.p[i], s.unit)}</b></div>`).join("")}</div>
-        <div class="note">Prix le plus bas parmi toutes les versions de la carte.</div></div>
+  const panel = $("#panel"), haut = panel.scrollTop;
+  const vs = versionsDe(c);
+  if (versionSel && !versionDe(c, versionSel)) versionSel = "";
+  const vSel = versionDe(c, versionSel);
+  const cle = cleColl(c.id, versionSel), q = coll[cle] || 0, autres = qteCarte(c.id) - q;
+  const triees = [...vs].sort((a, b) => (b.prix > 0 ? b.prix : -1) - (a.prix > 0 ? a.prix : -1));
+  const blocVersions = vs.length ? `<h3>Versions et prix (${vs.length})</h3>
+    <div class="versions">
+      <button class="ver ${versionSel === "" ? "on" : ""}" data-ver=""><span class="vcode">Toutes</span>
+        <span class="vrar">la moins chère</span><span class="vprix">${money(c.p[0], "€")}</span></button>
+      ${triees.map(v => { const n = coll[cleColl(c.id, v.ver)] || 0;
+        return `<button class="ver ${v.ver === versionSel ? "on" : ""}" data-ver="${esc(v.ver)}"><span class="vcode">${esc(v.code)}</span>
+          <span class="vrar">${esc(nomRarete(v.rc))}${n ? ` · ×${n}` : ""}</span>
+          <span class="vprix">${money(v.prix > 0 ? v.prix : null, "$")}</span></button>`; }).join("")}
     </div>
+    <div class="note">Prix par version en dollars (YGOPRODeck, d'après TCGplayer) : ils ne se comparent pas directement au prix Cardmarket en €.</div>`
+    : `<div class="note">Les versions de cette carte ne sont pas encore dans les données (relance le relevé de prix).</div>`;
+  const libelle = vSel ? libelleVersion(vSel) : "version non précisée";
+  panel.innerHTML = `
+    <button class="close" id="x" aria-label="Fermer">✕</button>
+    <div class="stage" id="stage"><div class="slot" id="slot"><div class="float">
+      <div class="card3d" id="card3d" style="--shine:${vSel ? brillance(vSel.rc) : 0.5}">
+        <img src="${IMG_GRAND(c.id)}" alt="${esc(c.name)}" onerror="this.onerror=null;this.src='${IMG(c.id)}'"><div class="shine"></div>
+      </div></div></div></div>
+    <div class="hint">Glisse le doigt sur la carte pour l'incliner · <button class="lien" id="btn-zoom">🔍 Agrandir pour lire</button></div>
+    <h2>${esc(c.name)}</h2>${c.fr ? `<div class="note" style="margin:-2px 0 6px">${esc(c.en)}</div>` : ""}
+    <div class="desc" id="desc"></div>
+    ${blocVersions}
+    ${q ? `<div class="qty center"><button data-m="${esc(cle)}">−</button><b>${q} × ${esc(libelle)}</b><button data-p="${esc(cle)}">+</button></div>`
+        : `<button class="big" data-p="${esc(cle)}">Ajouter ${vSel ? "cette version" : "à ma collection"}</button>`}
+    ${autres > 0 ? `<div class="note" style="text-align:center">+ ${autres} autre${autres > 1 ? "s" : ""} exemplaire${autres > 1 ? "s" : ""} de cette carte dans ta collection</div>` : ""}
+    <h3>Prix de la carte (toutes versions)</h3>
+    <div class="prices">${SOURCES.map((s, i) => `<div>${s.label} : <b>${money(c.p[i], s.unit)}</b></div>`).join("")}</div>
+    <div class="note">Le prix le plus bas trouvé parmi toutes les versions de la carte.</div>
     <div class="chips">${SOURCES.map((s, i) =>
       `<button class="chip ${i === sourceIdx ? "on" : ""}" data-s="${i}">${s.label}</button>`).join("")}</div>
-    <div class="chart">${courbe(c.id, sourceIdx)}</div>
-    ${q ? `<div class="qty" style="justify-content:center;margin-top:14px">
-        <button data-m="${c.id}">−</button><b>${q} dans ma collection</b><button data-p="${c.id}">+</button></div>`
-        : `<button class="big" data-p="${c.id}">Ajouter à ma collection</button>`}`;
+    <div class="chart">${courbe(c.id, sourceIdx)}</div>`;
+  panel.scrollTop = haut;
+  lier3D(); remplirDescription(c.id);
 }
 
 // ───────────── Scanner ─────────────
@@ -628,10 +796,13 @@ document.addEventListener("click", e => {
     return afficherScan();
   }
   if (t.id === "x") return fermer();
+  if (t.id === "btn-zoom") return ouvrirZoom();
+  if (t.id === "zoom-x") return fermerZoom();
+  if (t.dataset.ver !== undefined) { versionSel = t.dataset.ver; return dessinerFiche(); }
   if (t.dataset.s) { sourceIdx = +t.dataset.s; return dessinerFiche(); }
   if (t.dataset.p) return setQty(t.dataset.p, (coll[t.dataset.p] || 0) + 1);
   if (t.dataset.m) return setQty(t.dataset.m, (coll[t.dataset.m] || 0) - 1);
-  if (t.dataset.o) return ouvrir(t.dataset.o);
+  if (t.dataset.o) return ouvrir(t.dataset.o, t.dataset.v);
 });
 $("#q").addEventListener("input", chercher);
 $("#photo").addEventListener("change", e => {

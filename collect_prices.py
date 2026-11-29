@@ -34,8 +34,8 @@ LATEST = DOSSIER / "latest.csv"
 # Les prix suivis (noms utilisés par l'API)
 SOURCES = ["cardmarket_price", "tcgplayer_price", "ebay_price"]
 ENTETE_HISTORY = ["date", "card_id", "name"] + SOURCES
-# name_fr puis codes sont en DERNIÈRES colonnes pour ne pas décaler les autres
-ENTETE_LATEST = ["card_id", "name"] + SOURCES + ["name_fr", "codes"]
+# name_fr, codes puis versions sont en DERNIÈRES colonnes pour ne pas décaler les autres
+ENTETE_LATEST = ["card_id", "name"] + SOURCES + ["name_fr", "codes", "versions"]
 
 
 def telecharger(langue=None):
@@ -54,6 +54,22 @@ def cle_set(code):
     return f"{m.group(1).upper()}-{int(m.group(3))}" if m else None
 
 
+def versions_de(carte):
+    """Liste compacte des versions d'une carte : 'LOB-EN005~UR~12.50 SDY-006~C~0.30'.
+    Chaque version = code de set ~ rareté (abréviation) ~ prix en dollars (champ set_price de l'API)."""
+    vues, sorties = set(), []
+    for e in carte.get("card_sets") or []:
+        code = (e.get("set_code") or "").strip().replace(" ", "")
+        rarete = (e.get("set_rarity_code") or "").strip().strip("()") or \
+                 (e.get("set_rarity") or "").strip().replace(" ", "_")
+        if not code or (code, rarete) in vues:
+            continue
+        vues.add((code, rarete))
+        prix = str(e.get("set_price") or "").strip()
+        sorties.append(f"{code}~{rarete.replace('~', '')}~{prix}")
+    return " ".join(sorties)
+
+
 def extraire_prix(donnees):
     """Transforme la réponse de l'API en {card_id: {name, prix...}}."""
     cartes = {}
@@ -64,6 +80,7 @@ def extraire_prix(donnees):
         cartes[str(carte["id"])] = {
             "name": carte.get("name", ""),
             "codes": " ".join(sorted(c for c in codes if c)),
+            "versions": versions_de(carte),
             **{source: prix.get(source, "") for source in SOURCES},
         }
     return cartes
@@ -148,7 +165,7 @@ def main():
             ecrivain.writerow(
                 [card_id, carte["name"]]
                 + [carte[s] for s in SOURCES]
-                + [nom_fr(card_id, carte["name"]), carte["codes"]]
+                + [nom_fr(card_id, carte["name"]), carte["codes"], carte["versions"]]
             )
 
     print(f"{aujourdhui} : {len(nouveaux)} cartes lues, {len(changements)} prix changés.")
