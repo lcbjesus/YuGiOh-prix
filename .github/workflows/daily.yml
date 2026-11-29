@@ -8,12 +8,19 @@ on:
 permissions:
   contents: write           # nécessaire pour enregistrer les fichiers de prix
 
+concurrency:
+  group: releve-prix        # un seul relevé à la fois
+  cancel-in-progress: false
+
 jobs:
   collecte:
     runs-on: ubuntu-latest
+    timeout-minutes: 15     # sécurité : un relevé ne peut plus rester bloqué
     steps:
       - name: Récupérer le projet
         uses: actions/checkout@v4
+        with:
+          ref: main         # toujours la version la plus récente, même après un « Re-run »
 
       - name: Installer Python
         uses: actions/setup-python@v5
@@ -29,4 +36,5 @@ jobs:
           git config user.email "price-bot@users.noreply.github.com"
           git add history.csv latest.csv
           git diff --staged --quiet || git commit -m "Prix du $(date +%F)"
+          git pull --rebase origin main
           git push
