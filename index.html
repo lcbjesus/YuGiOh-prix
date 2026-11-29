@@ -487,7 +487,8 @@ const OCR_JS = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.m
 const OCR_LOCAL = new URLSearchParams(location.search).get("ocr"); // pour les tests
 const CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
 let flux = null, worker = null, workerPromise = null, occupe = false, dernierScan = null;
-const msgScan = t => { $("#cam-msg").textContent = t; };
+let msgBase = "";
+const msgScan = t => { msgBase = t; $("#cam-msg").textContent = t; };
 
 async function demarrerCamera() {
   if (flux) return;
@@ -522,13 +523,19 @@ function lecteur() {
     } };
     if (OCR_LOCAL) Object.assign(options, { workerPath: OCR_LOCAL + "/worker.min.js",
       corePath: OCR_LOCAL + "/core", langPath: OCR_LOCAL + "/lang", gzip: true });
-    worker = await Tesseract.createWorker("fra", 1, options);
+    const attente = new Promise((_, ko) => setTimeout(() =>
+      ko(new Error("le lecteur de texte n'a pas démarré (connexion lente ?)")), 120000));
+    worker = await Promise.race([Tesseract.createWorker("fra", 1, options), attente]);
     return worker;
   })().catch(e => { workerPromise = null; throw e; });
   return workerPromise;
 }
+const FIN = new Error("temps écoulé");
+let limite = 0, nbOcr = 0;
 async function ocr(canvas, psm, liste) {
   const w = await lecteur();
+  if (limite && Date.now() > limite) throw FIN;
+  nbOcr++;
   await w.setParameters({ tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: liste || "" });
   const r = await w.recognize(canvas);
   return r.data.text || "";
@@ -659,6 +666,7 @@ async function analyser(img, cadre) {
   const identifiee = () => ids.length > 0 || parCode(codes).length > 0;
   const lignesDe = () => textes.join("\n").split("\n").map(s => s.trim()).filter(s => s.length >= 4);
   const chiffres = "0123456789";
+  try {
 
   // 1) Numéro de bas de carte (en bas à gauche).
   // Réglage choisi après essais sur une vraie carte : des bandes hautes (14 %) lues en
@@ -704,6 +712,8 @@ async function analyser(img, cadre) {
     }
   }
 
+  } catch (e) { if (e !== FIN) throw e; }
+
   const parId = ids.map(id => byId.get(id)).filter(Boolean);
   const exact = parCode(codes);
   const lignes = lignesDe();
@@ -729,7 +739,10 @@ function afficherScan() {
     + bloc(parId.length || e.length ? "Autres cartes au nom proche" : "Cartes au nom proche", n)
     + `<div class="codebox"><input id="code-man" placeholder="Code de la carte (ex : LOB-EN005)" autocapitalize="characters">
          <button id="btn-code">Chercher</button></div>`
-    + `<details><summary>Texte lu par l'appli (utile pour la mettre au point)</summary>
+    + `<details><summary>Détails de la lecture (utile pour la mettre au point)</summary>
+         ${dernierScan.diag ? `<div class="note">Image analysée : ${dernierScan.diag.w}×${dernierScan.diag.h} px · ${dernierScan.diag.cadre ? "caméra" : "photo"} ·
+           ${(dernierScan.diag.ms / 1000).toFixed(1)} s · ${dernierScan.diag.n} lectures${dernierScan.diag.expire ? " · arrêtée (trop long)" : ""}</div>
+           ${dernierScan.diag.vignette ? `<img src="${dernierScan.diag.vignette}" alt="" style="max-width:220px;border-radius:8px;margin:6px 0">` : ""}` : ""}
          <pre>${esc(textes.join("\n---\n").trim() || "(rien)")}</pre></details>`;
 }
 
@@ -738,10 +751,24 @@ async function lancer(fabriquerImage, cadre) {
   occupe = true; $("#btn-scan").disabled = $("#btn-photo").disabled = true;
   try {
     const img = await fabriquerImage();
-    dernierScan = await analyser(img, cadre);
+    const t0 = Date.now(); nbOcr = 0;
+    msgScan("Lecture en cours…");
+    const compteur = setInterval(() => { $("#cam-msg").textContent = `${msgBase} (${Math.round((Date.now() - t0) / 1000)} s)`; }, 1000);
+    await lecteur();                       // le temps de démarrage du lecteur ne compte pas dans la limite
+    limite = Date.now() + (cadre ? 30000 : 45000);
+    try { dernierScan = await analyser(img, cadre); } finally { clearInterval(compteur); }
+    const expire = Date.now() > limite; limite = 0;
+    let vignette = "";
+    try {
+      const k = 220 / img.width, v = document.createElement("canvas");
+      v.width = 220; v.height = Math.round(img.height * k);
+      v.getContext("2d").drawImage(img, 0, 0, v.width, v.height);
+      vignette = v.toDataURL("image/jpeg", 0.6);
+    } catch (e) {}
+    dernierScan.diag = { w: img.width, h: img.height, ms: Date.now() - t0, n: nbOcr, expire, vignette, cadre };
     msgScan(dernierScan.parId.length || dernierScan.parCode.length || dernierScan.flou.length || dernierScan.parNom.length
       ? "Appuie sur « + » pour ajouter, ou sur la carte pour voir sa fiche."
-      : "Rien de reconnu. Réessaie !");
+      : (dernierScan.diag.expire ? "Trop long : j'ai arrêté. Réessaie avec plus de lumière, ou tape le code." : "Rien de reconnu. Réessaie !"));
     afficherScan();
   } catch (e) {
     msgScan("Erreur : " + (e.message || e));
