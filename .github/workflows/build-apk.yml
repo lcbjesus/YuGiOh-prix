@@ -1,0 +1,125 @@
+name: Fabriquer l'appli Android
+
+on:
+  workflow_dispatch:        # se lance à la main : Actions → Fabriquer l'appli Android → Run workflow
+
+permissions:
+  contents: write           # nécessaire pour déposer l'appli dans « Releases »
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Récupérer le projet
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Créer le projet Android
+        run: |
+          mkdir -p build_apk/www
+          cd build_apk
+          echo '<!doctype html><title>Mes cartes</title>' > www/index.html
+          npm init -y
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "fr.leo.ygoscan",
+            "appName": "Mes cartes Yu-Gi-Oh",
+            "webDir": "www",
+            "server": {
+              "url": "https://lcbjesus.github.io/YuGiOh-prix/",
+              "androidScheme": "https"
+            }
+          }
+          EOF
+          npx cap add android
+
+      - name: Régler l'appli (caméra, numéro de version, icône)
+        run: |
+          cd build_apk/android
+          # autoriser la caméra (sinon le scanner ne peut pas s'ouvrir)
+          sed -i 's#<uses-permission android:name="android.permission.INTERNET" />#&\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />#' app/src/main/AndroidManifest.xml
+          grep -q "permission.CAMERA" app/src/main/AndroidManifest.xml
+          # numéro de version qui augmente à chaque fabrication (pour pouvoir mettre à jour)
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/" app/build.gradle
+          # icône : une petite carte dorée (si ça échoue, l'icône par défaut reste, ce n'est pas grave)
+          sed -i 's/#FFFFFF/#0B0F1A/' app/src/main/res/values/ic_launcher_background.xml || true
+          pip install --quiet pillow || true
+          python3 - <<'EOF' || echo "Icône par défaut conservée"
+          import glob, sys
+          from PIL import Image, ImageDraw
+          res = "app/src/main/res"
+          OR, NAVY = (240, 180, 41, 255), (11, 15, 26, 255)
+          def carte(taille, fond, part):
+              k = 4; n = taille * k
+              im = Image.new("RGBA", (n, n), NAVY if fond else (0, 0, 0, 0))
+              d = ImageDraw.Draw(im)
+              h = n * part; w = h * 0.69
+              x0, y0 = (n - w) / 2, (n - h) / 2
+              d.rounded_rectangle([x0, y0, x0 + w, y0 + h], radius=w * 0.09, fill=OR)
+              m = w * 0.09
+              d.rounded_rectangle([x0 + m, y0 + m, x0 + w - m, y0 + h - m], radius=w * 0.05, fill=(30, 22, 50, 255))
+              d.rectangle([x0 + m * 1.6, y0 + h * 0.13, x0 + w - m * 1.6, y0 + h * 0.62], fill=(70, 120, 200, 255))
+              d.polygon([(x0 + w * 0.5, y0 + h * 0.2), (x0 + w * 0.78, y0 + h * 0.55), (x0 + w * 0.22, y0 + h * 0.55)], fill=(200, 60, 120, 255))
+              for i in range(3):
+                  y = y0 + h * (0.69 + i * 0.07)
+                  d.rectangle([x0 + m * 1.6, y, x0 + w - m * 1.6, y + h * 0.03], fill=(210, 205, 190, 255))
+              return im.resize((taille, taille), Image.LANCZOS)
+          for f in glob.glob(res + "/mipmap-*/ic_launcher*.png"):
+              t = Image.open(f).size[0]
+              if f.endswith("_foreground.png"):
+                  im = carte(t, False, 0.5)
+              else:
+                  im = carte(t, True, 0.74)
+                  if f.endswith("_round.png"):
+                      masque = Image.new("L", (t * 4, t * 4), 0)
+                      ImageDraw.Draw(masque).ellipse([0, 0, t * 4 - 1, t * 4 - 1], fill=255)
+                      im.putalpha(masque.resize((t, t), Image.LANCZOS))
+              im.save(f)
+          print("icônes remplacées")
+          EOF
+
+      - name: Clé de signature (pour mettre à jour l'appli sans la désinstaller)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            echo "Clé de signature fixe utilisée."
+          else
+            echo "::warning::Secret KEYSTORE_B64 absent : l'appli sera signée avec une clé jetable, il faudra la désinstaller avant chaque mise à jour (et tu perdrais ta collection)."
+          fi
+
+      - name: Fabriquer l'APK
+        run: |
+          cd build_apk/android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Publier l'APK dans « Releases »
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp build_apk/android/app/build/outputs/apk/debug/app-debug.apk mes-cartes-yugioh.apk
+          gh release delete apk-latest --yes --cleanup-tag || true
+          gh release create apk-latest mes-cartes-yugioh.apk \
+            --target main \
+            --title "Appli Android (fabriquée le $(date +%F))" \
+            --notes "Télécharge mes-cartes-yugioh.apk sur ton téléphone Android et ouvre-le pour l'installer."
