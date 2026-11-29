@@ -59,6 +59,26 @@
   .big { width: 100%; padding: 13px; margin-top: 14px; border-radius: 12px; border: 0;
     background: var(--accent); color: var(--bg); font-size: 16px; font-weight: 700; }
   .err { color: var(--bad); padding: 16px; }
+  .tab { font-size: 14px; padding: 10px 4px; }
+  /* scanner */
+  .cam { position: relative; aspect-ratio: 3 / 4; max-height: 62vh; width: 100%; margin: 0 auto 10px;
+    background: #000; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); }
+  .cam video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .guide { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); height: 88%;
+    aspect-ratio: 59 / 86; border: 2px dashed var(--accent); border-radius: 8px;
+    box-shadow: 0 0 0 999px rgba(0,0,0,.5); pointer-events: none; }
+  .btns { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
+  .btns .big { margin-top: 0; }
+  .big.alt { background: var(--panel); color: var(--text); border: 1px solid var(--line); }
+  .big[disabled] { opacity: .5; }
+  .codebox { display: flex; gap: 8px; margin: 10px 0; }
+  .codebox input { flex: 1; padding: 11px 12px; font-size: 16px; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; text-transform: uppercase; }
+  .codebox button { padding: 0 14px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--text); font-size: 15px; }
+  h3 { font-size: 14px; color: var(--muted); margin: 14px 0 8px; font-weight: 600; }
+  details { margin-top: 12px; color: var(--muted); font-size: 13px; }
+  pre { white-space: pre-wrap; word-break: break-word; background: var(--panel); padding: 8px; border-radius: 8px; }
 </style>
 </head>
 <body>
@@ -66,7 +86,8 @@
   <h1>🃏 Mes cartes Yu-Gi-Oh!</h1>
   <div class="tabs">
     <button class="tab on" id="tab-search">Recherche</button>
-    <button class="tab" id="tab-coll">Ma collection</button>
+    <button class="tab" id="tab-scan">Scanner</button>
+    <button class="tab" id="tab-coll">Collection</button>
   </div>
 </header>
 <main>
@@ -74,6 +95,16 @@
     <input type="search" id="q" placeholder="Nom de la carte, en français ou en anglais" autocomplete="off">
     <div class="status" id="status">Chargement des prix…</div>
     <div id="results"></div>
+  </div>
+  <div id="view-scan" hidden>
+    <div class="cam" id="cam"><video id="video" playsinline muted autoplay></video><div class="guide"></div></div>
+    <div class="status" id="cam-msg">Place la carte dans le cadre, bien à plat, bien éclairée, sans reflet.</div>
+    <div class="btns">
+      <button class="big" id="btn-scan">📷 Scanner</button>
+      <button class="big alt" id="btn-photo">Prendre une photo</button>
+    </div>
+    <input type="file" id="photo" accept="image/*" capture="environment" hidden>
+    <div id="scan-out"></div>
   </div>
   <div id="view-coll" hidden></div>
 </main>
@@ -123,6 +154,8 @@ function parseCSV(t) {
 // ───────────── Données ─────────────
 let cards = [];            // toutes les cartes avec leur prix du jour
 const byId = new Map();    // id -> carte
+const setIndex = new Map(); // code de set sans langue ("LOB-5") -> [ids]
+const simple = s => norm(s).replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 const history = new Map(); // id -> [{d: "2026-11-29", v: [cm, tcg, ebay]}]
 let firstDate = null, lastDate = null, dayCount = 0;
 
@@ -140,8 +173,14 @@ async function charger() {
     // et on cherche dans les deux langues.
     const fr = (r[5] || "").trim();
     const c = { id: r[0], en: r[1], fr, name: fr || r[1],
-      key: norm(r[1] + " " + fr), p: [num(r[2]), num(r[3]), num(r[4])] };
+      key: norm(r[1] + " " + fr), p: [num(r[2]), num(r[3]), num(r[4])],
+      noms: [...new Set([r[1], fr].filter(Boolean).map(simple))] };
     cards.push(c); byId.set(c.id, c);
+    // r[6] = codes de set sans la langue (ex. "LOB-5 SDY-6"), pour le scanner
+    for (const k of (r[6] || "").split(" ").filter(Boolean)) {
+      if (!setIndex.has(k)) setIndex.set(k, []);
+      setIndex.get(k).push(c.id);
+    }
   }
   const jours = new Set();
   for (const r of parseCSV(th).slice(1)) {
@@ -272,18 +311,252 @@ function dessinerFiche() {
         : `<button class="big" data-p="${c.id}">Ajouter à ma collection</button>`}`;
 }
 
+// ───────────── Scanner ─────────────
+// La lecture du texte (OCR) se fait DANS le téléphone avec Tesseract.js :
+// aucune photo n'est envoyée nulle part. Le lecteur (~10 Mo) est téléchargé
+// la première fois, puis gardé en cache par le navigateur.
+const OCR_JS = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
+const OCR_LOCAL = new URLSearchParams(location.search).get("ocr"); // pour les tests
+const CODE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+let flux = null, worker = null, workerPromise = null, occupe = false, dernierScan = null;
+const msgScan = t => { $("#cam-msg").textContent = t; };
+
+async function demarrerCamera() {
+  if (flux) return;
+  try {
+    flux = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    const v = $("#video"); v.srcObject = flux; await v.play();
+  } catch (e) {
+    flux = null;
+    msgScan("Caméra indisponible (" + (e.name || "erreur") + "). Utilise « Prendre une photo ».");
+  }
+}
+function arreterCamera() {
+  if (flux) flux.getTracks().forEach(t => t.stop());
+  flux = null;
+}
+
+function chargerScript(src) {
+  return new Promise((ok, ko) => {
+    const s = document.createElement("script"); s.src = src; s.onload = ok;
+    s.onerror = () => ko(new Error("Impossible de charger le lecteur de texte (connexion ?)"));
+    document.head.appendChild(s);
+  });
+}
+function lecteur() {
+  if (worker) return Promise.resolve(worker);
+  if (!workerPromise) workerPromise = (async () => {
+    if (!window.Tesseract) await chargerScript(OCR_LOCAL ? OCR_LOCAL + "/tesseract.min.js" : OCR_JS);
+    const options = { logger: m => {
+      if (m.status === "recognizing text") return;
+      msgScan(m.status && m.status.includes("load") ? "Téléchargement du lecteur (première fois seulement)…" : "Préparation…");
+    } };
+    if (OCR_LOCAL) Object.assign(options, { workerPath: OCR_LOCAL + "/worker.min.js",
+      corePath: OCR_LOCAL + "/core", langPath: OCR_LOCAL + "/lang", gzip: true });
+    worker = await Tesseract.createWorker("fra", 1, options);
+    return worker;
+  })().catch(e => { workerPromise = null; throw e; });
+  return workerPromise;
+}
+async function ocr(canvas, psm, liste) {
+  const w = await lecteur();
+  await w.setParameters({ tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: liste || "" });
+  const r = await w.recognize(canvas);
+  return r.data.text || "";
+}
+
+// Découpe une zone (en fractions de l'image), l'agrandit, la passe en gris contrasté
+function recadrer(src, x0, y0, x1, y1, largeur) {
+  const sx = src.width * x0, sy = src.height * y0, sw = src.width * (x1 - x0), sh = src.height * (y1 - y0);
+  const k = largeur / sw;
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(sw * k)); c.height = Math.max(1, Math.round(sh * k));
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.imageSmoothingQuality = "high";
+  g.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height), p = d.data;
+  let lo = 255, hi = 0;
+  for (let i = 0; i < p.length; i += 4) {
+    const v = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
+    p[i] = p[i + 1] = p[i + 2] = v; if (v < lo) lo = v; if (v > hi) hi = v;
+  }
+  const f = 255 / Math.max(1, hi - lo);
+  for (let i = 0; i < p.length; i += 4) p[i] = p[i + 1] = p[i + 2] = (p[i] - lo) * f;
+  g.putImageData(d, 0, 0);
+  return c;
+}
+
+// "LOB-EN005", "LOB-FR005", "LOB-005" -> "LOB-5" (même règle que le collecteur)
+function cleSet(code) {
+  const m = /^([A-Z0-9]{2,6})-([A-Z]{0,3})(\d{1,4})$/.exec(String(code).replace(/\s+/g, "").toUpperCase());
+  return m ? m[1] + "-" + parseInt(m[3], 10) : null;
+}
+// Cherche des codes de set dans un texte lu par OCR (en corrigeant les confusions O/0, I/1…)
+function codesDansTexte(txt) {
+  const T = txt.toUpperCase().replace(/[‐‑–—_]/g, "-"), out = [];
+  const re = /([A-Z0-9]{2,6})\s*-\s*([A-Z]{0,3})\s*([0-9OQIL|SB]{2,4})(?![0-9A-Z])/g;
+  let m;
+  while ((m = re.exec(T))) {
+    const nb = m[3].replace(/[OQ]/g, "0").replace(/[IL|]/g, "1").replace(/S/g, "5").replace(/B/g, "8");
+    const k = cleSet(m[1] + "-" + m[2] + nb);
+    if (k && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+// L'OCR confond souvent O/0, I/1, S/5, B/8 : on essaie aussi ces variantes pour le début du code
+const CONFUS = { "0": "O", "O": "0", "1": "I", "I": "1", "5": "S", "S": "5", "8": "B", "B": "8" };
+function variantes(k) {
+  const [pre, nb] = k.split("-");
+  let liste = [""];
+  for (const ch of pre) liste = liste.flatMap(s => CONFUS[ch] ? [s + ch, s + CONFUS[ch]] : [s + ch]);
+  return liste.slice(0, 64).map(p => p + "-" + nb);
+}
+const parCode = codes => {
+  const ids = new Set();
+  for (const k of codes) for (const v of variantes(k)) for (const id of setIndex.get(v) || []) ids.add(id);
+  return [...ids].map(id => byId.get(id)).filter(Boolean);
+};
+
+// Distance entre deux textes (nombre de lettres à changer)
+function lev(a, b) {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++)
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// Cartes dont le nom ressemble à une des lignes lues
+function parNom(lignes) {
+  const scores = new Map();
+  for (const l of lignes) {
+    const n = simple(l);
+    if (n.length < 4 || n.length > 45) continue;
+    for (const c of cards) for (const k of c.noms) {
+      if (Math.abs(k.length - n.length) > Math.max(5, n.length * 0.35)) continue;
+      const r = 1 - lev(n, k) / Math.max(n.length, k.length);
+      if (r >= 0.62 && r > (scores.get(c) || 0)) scores.set(c, r);
+    }
+  }
+  return [...scores].sort((a, b) => b[1] - a[1]).slice(0, 5).map(x => x[0]);
+}
+
+// Analyse une image. cadre = true : image déjà recadrée sur la carte (caméra en direct).
+// Le code est écrit en minuscule juste sous l'illustration : une bande trop large l'englobe
+// dans le dessin et il n'est plus lu. On essaie donc plusieurs bandes étroites, une par une,
+// et on s'arrête dès qu'un code correspond à une vraie carte.
+async function analyser(img, cadre) {
+  const textes = []; let codes = [];
+  const ajouter = (txt) => {
+    textes.push(txt);
+    for (const k of codesDansTexte(txt)) if (!codes.includes(k)) codes.push(k);
+    return parCode(codes).length > 0;
+  };
+  let trouve = false;
+  if (cadre) {
+    // Image recadrée sur la carte (caméra en direct) : le nom est en haut, le code sous le dessin
+    msgScan("Lecture du nom…");
+    textes.push(await ocr(recadrer(img, 0.04, 0.02, 0.82, 0.12, 1000), 7));
+    msgScan("Lecture du code…");
+    for (const [y0, y1] of [[0.65, 0.71], [0.64, 0.70], [0.66, 0.72], [0.63, 0.69], [0.67, 0.73]]) {
+      if (trouve = ajouter(await ocr(recadrer(img, 0.40, y0, 1, y1, 1100), 7, CODE_CHARS))) break;
+    }
+    if (!trouve) for (const [y0, y1] of [[0.65, 0.71], [0.62, 0.68]]) {
+      if (trouve = ajouter(await ocr(recadrer(img, 0, y0, 1, y1, 1100), 7, CODE_CHARS))) break;
+    }
+  }
+  if (!cadre || !trouve) {
+    // Lecture de toute l'image (surtout utile pour le nom)
+    msgScan("Lecture de la carte…");
+    trouve = ajouter(await ocr(recadrer(img, 0, 0, 1, 1, Math.min(1800, Math.max(900, img.width))), 3));
+  }
+  if (!cadre && !trouve) {
+    // Photo non recadrée : on balaie l'image par bandes horizontales à la recherche du code
+    msgScan("Recherche du code sur la photo…");
+    // (réglages choisis après essais : bandes fines et rapprochées, car le code est minuscule)
+    for (const [haut, pas, mode] of [[0.05, 0.015, 7], [0.07, 0.02, 6]])
+      for (let y = 0.30; y < 0.92 && !trouve; y += pas)
+        trouve = ajouter(await ocr(recadrer(img, 0, y, 1, Math.min(1, y + haut), 1400), mode, CODE_CHARS));
+  }
+  const lignesDe = () => textes.join("\n").split("\n").map(s => s.trim()).filter(s => s.length >= 4);
+  if (!cadre && !parCode(codes).length && !parNom(lignesDe().slice(0, 60)).length) {
+    // Toujours rien : on cherche le NOM de la carte en balayant le haut de la photo
+    msgScan("Recherche du nom sur la photo…");
+    for (let y = 0; y < 0.45; y += 0.025) {
+      textes.push(await ocr(recadrer(img, 0, y, 1, Math.min(1, y + 0.09), 1100), 7));
+      if (parNom(lignesDe().slice(0, 60)).length) break;
+    }
+  }
+  const lignes = lignesDe();
+  return { textes, codes, lignes, parCode: parCode(codes), parNom: parNom(lignes.slice(0, 60)) };
+}
+
+function afficherScan() {
+  const z = $("#scan-out");
+  if (!dernierScan) { z.innerHTML = ""; return; }
+  const { codes, textes, parCode: a, parNom: b0 } = dernierScan;
+  const b = b0.filter(c => !a.includes(c));
+  const bloc = (titre, liste) => liste.length ? `<h3>${titre}</h3>` + liste.map(c => ligneCarte(c, "search")).join("") : "";
+  const vide = !a.length && !b.length;
+  z.innerHTML =
+    (vide ? `<div class="empty">Carte non reconnue.<br>Réessaie avec plus de lumière, sans reflet, ou tape le code ci-dessous.</div>` : "")
+    + bloc(`Trouvée grâce au code ${esc(codes.filter(k => parCode([k]).length).join(", "))}`, a)
+    + bloc(a.length ? "Autres cartes au nom proche" : "Cartes au nom proche", b)
+    + `<div class="codebox"><input id="code-man" placeholder="Code de la carte (ex : LOB-EN005)" autocapitalize="characters">
+         <button id="btn-code">Chercher</button></div>`
+    + `<details><summary>Texte lu par l'appli (utile pour la mettre au point)</summary>
+         <pre>${esc(textes.join("\n---\n").trim() || "(rien)")}</pre></details>`;
+}
+
+async function lancer(fabriquerImage, cadre) {
+  if (occupe) return;
+  occupe = true; $("#btn-scan").disabled = $("#btn-photo").disabled = true;
+  try {
+    const img = await fabriquerImage();
+    dernierScan = await analyser(img, cadre);
+    msgScan(dernierScan.parCode.length || dernierScan.parNom.length
+      ? "Appuie sur « + » pour ajouter, ou sur la carte pour voir sa fiche."
+      : "Rien de reconnu. Réessaie !");
+    afficherScan();
+  } catch (e) {
+    msgScan("Erreur : " + (e.message || e));
+  } finally {
+    occupe = false; $("#btn-scan").disabled = $("#btn-photo").disabled = false;
+  }
+}
+
+// Image prise dans le cadre de la caméra en direct
+function capturerCadre() {
+  const v = $("#video");
+  if (!flux || !v.videoWidth) throw new Error("La caméra n'est pas prête. Utilise « Prendre une photo ».");
+  const cam = $("#cam").getBoundingClientRect(), gd = $(".guide").getBoundingClientRect();
+  const s = Math.max(cam.width / v.videoWidth, cam.height / v.videoHeight);
+  const ox = (v.videoWidth * s - cam.width) / 2, oy = (v.videoHeight * s - cam.height) / 2;
+  const sx = (gd.left - cam.left + ox) / s, sy = (gd.top - cam.top + oy) / s;
+  const c = document.createElement("canvas");
+  c.width = Math.round(gd.width / s); c.height = Math.round(gd.height / s);
+  c.getContext("2d").drawImage(v, sx, sy, gd.width / s, gd.height / s, 0, 0, c.width, c.height);
+  return c;
+}
+
 // ───────────── Navigation et clics ─────────────
 let onglet = "search";
 function montrer(o) {
   onglet = o;
-  $("#view-search").hidden = o !== "search";
-  $("#view-coll").hidden = o !== "coll";
-  $("#tab-search").classList.toggle("on", o === "search");
-  $("#tab-coll").classList.toggle("on", o === "coll");
+  for (const v of ["search", "scan", "coll"]) {
+    $("#view-" + v).hidden = o !== v;
+    $("#tab-" + v).classList.toggle("on", o === v);
+  }
+  if (o === "scan") demarrerCamera(); else arreterCamera();
   refresh();
 }
 function refresh() {
-  if (onglet === "coll") afficherCollection(); else chercher();
+  if (onglet === "coll") afficherCollection();
+  else if (onglet === "scan") afficherScan();
+  else chercher();
   if (ouverte) dessinerFiche();
 }
 
@@ -291,6 +564,15 @@ document.addEventListener("click", e => {
   const t = e.target.closest("button, [data-o]"); if (!t) { if (e.target.id === "sheet") fermer(); return; }
   if (t.id === "tab-search") return montrer("search");
   if (t.id === "tab-coll") return montrer("coll");
+  if (t.id === "tab-scan") return montrer("scan");
+  if (t.id === "btn-scan") return lancer(async () => capturerCadre(), true);
+  if (t.id === "btn-photo") return $("#photo").click();
+  if (t.id === "btn-code") {
+    const k = cleSet($("#code-man").value);
+    dernierScan = { codes: k ? [k] : [], textes: ["(code tapé à la main)"], parCode: k ? parCode([k]) : [], parNom: [] };
+    if (!k) msgScan("Code invalide. Exemple : LOB-EN005");
+    return afficherScan();
+  }
   if (t.id === "x") return fermer();
   if (t.dataset.s) { sourceIdx = +t.dataset.s; return dessinerFiche(); }
   if (t.dataset.p) return setQty(t.dataset.p, (coll[t.dataset.p] || 0) + 1);
@@ -298,6 +580,10 @@ document.addEventListener("click", e => {
   if (t.dataset.o) return ouvrir(t.dataset.o);
 });
 $("#q").addEventListener("input", chercher);
+$("#photo").addEventListener("change", e => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (f) lancer(() => createImageBitmap(f, { imageOrientation: "from-image" }), false);
+});
 
 charger().then(() => {
   $("#status").textContent = `${cards.length.toLocaleString("fr-FR")} cartes · historique de ${dayCount} jour${dayCount > 1 ? "s" : ""} (depuis le ${firstDate})`;

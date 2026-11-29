@@ -20,6 +20,7 @@ Utilisation :
 import argparse
 import csv
 import json
+import re
 import sys
 import urllib.request
 from datetime import date
@@ -33,8 +34,8 @@ LATEST = DOSSIER / "latest.csv"
 # Les prix suivis (noms utilisés par l'API)
 SOURCES = ["cardmarket_price", "tcgplayer_price", "ebay_price"]
 ENTETE_HISTORY = ["date", "card_id", "name"] + SOURCES
-# name_fr est en DERNIÈRE colonne pour ne pas décaler les autres
-ENTETE_LATEST = ["card_id", "name"] + SOURCES + ["name_fr"]
+# name_fr puis codes sont en DERNIÈRES colonnes pour ne pas décaler les autres
+ENTETE_LATEST = ["card_id", "name"] + SOURCES + ["name_fr", "codes"]
 
 
 def telecharger(langue=None):
@@ -47,14 +48,22 @@ def telecharger(langue=None):
         return json.load(reponse)
 
 
+def cle_set(code):
+    """'LOB-EN005' et 'LOB-FR005' deviennent tous les deux 'LOB-5' (sans la langue)."""
+    m = re.match(r"^([A-Za-z0-9]{2,6})-([A-Za-z]{0,3})(\d{1,4})$", (code or "").strip())
+    return f"{m.group(1).upper()}-{int(m.group(3))}" if m else None
+
+
 def extraire_prix(donnees):
     """Transforme la réponse de l'API en {card_id: {name, prix...}}."""
     cartes = {}
     for carte in donnees.get("data", []):
         prix_liste = carte.get("card_prices") or [{}]
         prix = prix_liste[0]
+        codes = {cle_set(e.get("set_code")) for e in carte.get("card_sets") or []}
         cartes[str(carte["id"])] = {
             "name": carte.get("name", ""),
+            "codes": " ".join(sorted(c for c in codes if c)),
             **{source: prix.get(source, "") for source in SOURCES},
         }
     return cartes
@@ -139,7 +148,7 @@ def main():
             ecrivain.writerow(
                 [card_id, carte["name"]]
                 + [carte[s] for s in SOURCES]
-                + [nom_fr(card_id, carte["name"])]
+                + [nom_fr(card_id, carte["name"]), carte["codes"]]
             )
 
     print(f"{aujourdhui} : {len(nouveaux)} cartes lues, {len(changements)} prix changés.")
