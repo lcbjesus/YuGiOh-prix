@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1117">
+<title>Mes cartes Yu-Gi-Oh!</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3;
+    --muted: #8b949e; --accent: #f0b429; --good: #3fb950; --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 14px 16px 0; position: sticky; top: 0; background: var(--bg); z-index: 5; }
+  h1 { font-size: 18px; margin: 0 0 10px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 10px; }
+  .tab { flex: 1; padding: 10px; border: 1px solid var(--line); background: var(--panel);
+    color: var(--muted); border-radius: 10px; font-size: 15px; }
+  .tab.on { color: var(--bg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  main { padding: 0 16px 80px; }
+  input[type=search] { width: 100%; padding: 12px 14px; font-size: 16px; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; }
+  .status { color: var(--muted); font-size: 13px; margin: 4px 0 12px; }
+  .row { display: flex; gap: 12px; align-items: center; padding: 10px; margin-bottom: 8px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  .row img { width: 48px; height: 70px; object-fit: cover; border-radius: 4px; background: #222; flex: none; }
+  .row .info { flex: 1; min-width: 0; }
+  .row .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .price { color: var(--muted); font-size: 14px; }
+  .qty { display: flex; align-items: center; gap: 8px; }
+  .qty button, .add { width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--text); font-size: 20px; }
+  .add { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 700; }
+  .total { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .total b { font-size: 22px; color: var(--accent); }
+  .empty { color: var(--muted); text-align: center; padding: 30px 10px; }
+  /* fiche carte */
+  #sheet { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; z-index: 20;
+    align-items: flex-end; }
+  #sheet.open { display: flex; }
+  .panel { background: var(--bg); width: 100%; max-height: 92vh; overflow: auto;
+    border-radius: 18px 18px 0 0; padding: 16px; border-top: 1px solid var(--line); }
+  .panel .top { display: flex; gap: 14px; }
+  .panel .top img { width: 110px; border-radius: 6px; flex: none; background: #222; }
+  .panel h2 { margin: 0 0 6px; font-size: 19px; }
+  .prices { display: grid; gap: 6px; margin-top: 6px; }
+  .chips { display: flex; gap: 8px; margin: 14px 0 8px; flex-wrap: wrap; }
+  .chip { padding: 7px 12px; border-radius: 999px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--muted); font-size: 14px; }
+  .chip.on { color: var(--bg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .chart { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px; }
+  .chart svg { width: 100%; height: auto; display: block; }
+  .note { color: var(--muted); font-size: 13px; margin-top: 8px; }
+  .close { float: right; border: 0; background: var(--panel); color: var(--text); width: 36px; height: 36px;
+    border-radius: 50%; font-size: 18px; }
+  .big { width: 100%; padding: 13px; margin-top: 14px; border-radius: 12px; border: 0;
+    background: var(--accent); color: var(--bg); font-size: 16px; font-weight: 700; }
+  .err { color: var(--bad); padding: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🃏 Mes cartes Yu-Gi-Oh!</h1>
+  <div class="tabs">
+    <button class="tab on" id="tab-search">Recherche</button>
+    <button class="tab" id="tab-coll">Ma collection</button>
+  </div>
+</header>
+<main>
+  <div id="view-search">
+    <input type="search" id="q" placeholder="Nom de la carte (ex : Magicien Sombre, Dark Magician)" autocomplete="off">
+    <div class="status" id="status">Chargement des prix…</div>
+    <div id="results"></div>
+  </div>
+  <div id="view-coll" hidden></div>
+</main>
+
+<div id="sheet"><div class="panel" id="panel"></div></div>
+
+<script>
+// ───────────── Réglages ─────────────
+// Où l'appli va chercher les fichiers de prix. Pour tester en local : ?src=./
+const REPO = "lcbjesus/YuGiOh-prix";
+const BASE = new URLSearchParams(location.search).get("src")
+  || `https://raw.githubusercontent.com/${REPO}/main/`;
+
+const SOURCES = [
+  { key: "cardmarket", label: "Cardmarket", unit: "€", col: 3 },
+  { key: "tcgplayer",  label: "TCGplayer",  unit: "$", col: 4 },
+  { key: "ebay",       label: "eBay",       unit: "$", col: 5 },
+];
+// NB : les images viennent du site YGOPRODeck (pratique pour un test perso ;
+// pour une vraie appli publique il faudra les stocker nous-mêmes).
+const IMG = id => `https://images.ygoprodeck.com/images/cards_small/${id}.jpg`;
+
+// ───────────── Outils ─────────────
+const $ = s => document.querySelector(s);
+const esc = s => s.replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const norm = s => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+const num = v => { const n = parseFloat(v); return Number.isFinite(n) ? n : null; };
+const money = (v, unit) => v == null ? "—" : v.toFixed(2).replace(".", ",") + " " + unit;
+
+// Lecteur de CSV (gère les noms de cartes avec des virgules ou des guillemets)
+function parseCSV(t) {
+  const rows = []; let row = [], f = "", q = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (q) {
+      if (c === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; }
+      else f += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { row.push(f); f = ""; }
+    else if (c === "\n") { row.push(f); rows.push(row); row = []; f = ""; }
+    else if (c !== "\r") f += c;
+  }
+  if (f !== "" || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+
+// ───────────── Données ─────────────
+let cards = [];            // toutes les cartes avec leur prix du jour
+const byId = new Map();    // id -> carte
+const history = new Map(); // id -> [{d: "2026-11-29", v: [cm, tcg, ebay]}]
+let firstDate = null, lastDate = null, dayCount = 0;
+
+async function charger() {
+  const lire = async nom => {
+    const r = await fetch(BASE + nom, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`${nom} : erreur ${r.status}`);
+    return r.text();
+  };
+  const [tl, th] = await Promise.all([lire("latest.csv"), lire("history.csv")]);
+
+  for (const r of parseCSV(tl).slice(1)) {
+    if (!r[0]) continue;
+    const c = { id: r[0], name: r[1], key: norm(r[1]), p: [num(r[2]), num(r[3]), num(r[4])] };
+    cards.push(c); byId.set(c.id, c);
+  }
+  const jours = new Set();
+  for (const r of parseCSV(th).slice(1)) {
+    if (!r[1]) continue;
+    jours.add(r[0]);
+    if (!history.has(r[1])) history.set(r[1], []);
+    history.get(r[1]).push({ d: r[0], v: [num(r[3]), num(r[4]), num(r[5])] });
+  }
+  const liste = [...jours].sort();
+  firstDate = liste[0]; lastDate = liste[liste.length - 1]; dayCount = liste.length;
+}
+
+// ───────────── Collection (enregistrée sur le téléphone) ─────────────
+let coll = {};
+try { coll = JSON.parse(localStorage.getItem("ygo_coll") || "{}"); } catch (e) {}
+const saveColl = () => { try { localStorage.setItem("ygo_coll", JSON.stringify(coll)); } catch (e) {} };
+function setQty(id, n) {
+  if (n <= 0) delete coll[id]; else coll[id] = n;
+  saveColl(); refresh();
+}
+
+// ───────────── Affichage : recherche ─────────────
+function ligneCarte(c, mode) {
+  const q = coll[c.id] || 0;
+  const droite = mode === "coll"
+    ? `<div class="qty"><button data-m="${c.id}">−</button><b>${q}</b><button data-p="${c.id}">+</button></div>`
+    : `<button class="add" data-p="${c.id}" aria-label="Ajouter">${q ? q : "+"}</button>`;
+  const prix = mode === "coll" && c.p[0] != null
+    ? `${money(c.p[0], "€")} × ${q} = <b>${money(c.p[0] * q, "€")}</b>`
+    : money(c.p[0], "€") + " (Cardmarket)";
+  return `<div class="row">
+    <img src="${IMG(c.id)}" loading="lazy" alt="" onerror="this.style.visibility='hidden'" data-o="${c.id}">
+    <div class="info" data-o="${c.id}"><div class="name">${esc(c.name)}</div><div class="price">${prix}</div></div>
+    ${droite}</div>`;
+}
+
+function chercher() {
+  const q = norm($("#q").value.trim());
+  const zone = $("#results");
+  if (q.length < 2) { zone.innerHTML = '<div class="empty">Tape au moins 2 lettres.</div>'; return; }
+  const mots = q.split(/\s+/);
+  const trouves = cards.filter(c => mots.every(m => c.key.includes(m)));
+  trouves.sort((a, b) => (b.key.startsWith(q) - a.key.startsWith(q)) || a.key.length - b.key.length);
+  const affiche = trouves.slice(0, 60);
+  zone.innerHTML = affiche.length
+    ? affiche.map(c => ligneCarte(c, "search")).join("") +
+      (trouves.length > 60 ? `<div class="status">${trouves.length} résultats, précise ta recherche pour voir les autres.</div>` : "")
+    : '<div class="empty">Aucune carte trouvée.</div>';
+}
+
+// ───────────── Affichage : collection ─────────────
+function afficherCollection() {
+  const ids = Object.keys(coll).filter(id => byId.has(id));
+  const zone = $("#view-coll");
+  if (!ids.length) {
+    zone.innerHTML = '<div class="empty">Ta collection est vide.<br>Cherche une carte et appuie sur « + ».</div>';
+    return;
+  }
+  let total = 0, nb = 0;
+  for (const id of ids) { nb += coll[id]; total += (byId.get(id).p[0] || 0) * coll[id]; }
+  const triees = ids.map(id => byId.get(id)).sort((a, b) => a.name.localeCompare(b.name));
+  zone.innerHTML = `<div class="total">${nb} carte${nb > 1 ? "s" : ""} · ${ids.length} différente${ids.length > 1 ? "s" : ""}<br>
+    Valeur estimée : <b>${money(total, "€")}</b><div class="note">Prix Cardmarket du jour, la version la moins chère de chaque carte.</div></div>`
+    + triees.map(c => ligneCarte(c, "coll")).join("");
+}
+
+// ───────────── Fiche d'une carte + courbe ─────────────
+let ouverte = null, sourceIdx = 0;
+
+function serie(id, s) {
+  const pts = [];
+  for (const h of history.get(id) || []) if (h.v[s] != null) pts.push({ t: Date.parse(h.d), d: h.d, v: h.v[s] });
+  return pts;
+}
+
+function courbe(id, s) {
+  const pts = serie(id, s), u = SOURCES[s].unit;
+  if (!pts.length) return '<div class="note">Pas de prix connu pour cette source.</div>';
+  const fin = Date.parse(lastDate);
+  const W = 320, H = 170, L = 8, R = 8, T = 14, B = 26;
+  const t0 = pts[0].t, t1 = Math.max(fin, pts[pts.length - 1].t);
+  const vals = pts.map(p => p.v);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (lo === hi) { lo = lo * 0.9; hi = hi * 1.1 || 1; }
+  const x = t => t1 === t0 ? W / 2 : L + (t - t0) / (t1 - t0) * (W - L - R);
+  const y = v => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  let d = `M${x(pts[0].t)},${y(pts[0].v)}`;
+  for (let i = 1; i < pts.length; i++) d += ` H${x(pts[i].t)} V${y(pts[i].v)}`;
+  d += ` H${x(t1)}`;
+  const seul = pts.length === 1 && t1 === t0;
+  const dots = pts.map(p => `<circle cx="${x(p.t)}" cy="${y(p.v)}" r="3.5" fill="var(--accent)"/>`).join("");
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Courbe des prix">
+    <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="var(--line)"/>
+    ${seul ? "" : `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2"/>`}${dots}
+    <text x="${L}" y="${T - 3}" fill="var(--muted)" font-size="11">${money(hi, u)}</text>
+    <text x="${L}" y="${H - B - 4}" fill="var(--muted)" font-size="11">${money(lo, u)}</text>
+    <text x="${L}" y="${H - 8}" fill="var(--muted)" font-size="11">${pts[0].d}</text>
+    <text x="${W - R}" y="${H - 8}" fill="var(--muted)" font-size="11" text-anchor="end">${lastDate}</text>
+  </svg>`;
+  const msg = dayCount < 2
+    ? `<div class="note">Courbe en construction : ${dayCount} jour de données pour l'instant. Reviens demain, elle se remplit toute seule !</div>`
+    : `<div class="note">Un trait plat = le prix n'a pas changé. Données depuis le ${firstDate}.</div>`;
+  return svg + msg;
+}
+
+function ouvrir(id) { ouverte = id; sourceIdx = 0; dessinerFiche(); $("#sheet").classList.add("open"); }
+function fermer() { ouverte = null; $("#sheet").classList.remove("open"); }
+
+function dessinerFiche() {
+  const c = byId.get(ouverte); if (!c) return;
+  const q = coll[c.id] || 0;
+  $("#panel").innerHTML = `
+    <button class="close" id="x" aria-label="Fermer">✕</button>
+    <div class="top">
+      <img src="${IMG(c.id)}" alt="" onerror="this.style.visibility='hidden'">
+      <div><h2>${esc(c.name)}</h2>
+        <div class="prices">${SOURCES.map((s, i) =>
+          `<div>${s.label} : <b>${money(c.p[i], s.unit)}</b></div>`).join("")}</div>
+        <div class="note">Prix le plus bas parmi toutes les versions de la carte.</div></div>
+    </div>
+    <div class="chips">${SOURCES.map((s, i) =>
+      `<button class="chip ${i === sourceIdx ? "on" : ""}" data-s="${i}">${s.label}</button>`).join("")}</div>
+    <div class="chart">${courbe(c.id, sourceIdx)}</div>
+    ${q ? `<div class="qty" style="justify-content:center;margin-top:14px">
+        <button data-m="${c.id}">−</button><b>${q} dans ma collection</b><button data-p="${c.id}">+</button></div>`
+        : `<button class="big" data-p="${c.id}">Ajouter à ma collection</button>`}`;
+}
+
+// ───────────── Navigation et clics ─────────────
+let onglet = "search";
+function montrer(o) {
+  onglet = o;
+  $("#view-search").hidden = o !== "search";
+  $("#view-coll").hidden = o !== "coll";
+  $("#tab-search").classList.toggle("on", o === "search");
+  $("#tab-coll").classList.toggle("on", o === "coll");
+  refresh();
+}
+function refresh() {
+  if (onglet === "coll") afficherCollection(); else chercher();
+  if (ouverte) dessinerFiche();
+}
+
+document.addEventListener("click", e => {
+  const t = e.target.closest("button, [data-o]"); if (!t) { if (e.target.id === "sheet") fermer(); return; }
+  if (t.id === "tab-search") return montrer("search");
+  if (t.id === "tab-coll") return montrer("coll");
+  if (t.id === "x") return fermer();
+  if (t.dataset.s) { sourceIdx = +t.dataset.s; return dessinerFiche(); }
+  if (t.dataset.p) return setQty(t.dataset.p, (coll[t.dataset.p] || 0) + 1);
+  if (t.dataset.m) return setQty(t.dataset.m, (coll[t.dataset.m] || 0) - 1);
+  if (t.dataset.o) return ouvrir(t.dataset.o);
+});
+$("#q").addEventListener("input", chercher);
+
+charger().then(() => {
+  $("#status").textContent = `${cards.length.toLocaleString("fr-FR")} cartes · historique de ${dayCount} jour${dayCount > 1 ? "s" : ""} (depuis le ${firstDate})`;
+  refresh();
+}).catch(err => {
+  $("#status").innerHTML = `<div class="err">Impossible de charger les prix. ${esc(String(err.message || err))}<br>
+    Vérifie que le dépôt GitHub est bien en « Public ».</div>`;
+});
+</script>
+</body>
+</html>
