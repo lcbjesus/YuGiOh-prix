@@ -400,22 +400,85 @@ async function chargerDescription(id) {
   }
   return null;
 }
-function htmlDesc(d) {
+function htmlDesc(d, texte) {
   const meta = [d.humanReadableCardType || d.type, d.race, d.attribute,
     d.linkval ? "Lien " + d.linkval : d.level ? "Niveau " + d.level : "",
     d.scale != null ? "Échelle " + d.scale : "",
     d.atk != null ? "ATK " + d.atk : "", d.def != null ? "DEF " + d.def : ""].filter(Boolean).join(" · ");
-  return `<div class="meta">${esc(meta)}</div>${esc(d.desc).replace(/\r?\n/g, "<br>")}`;
+  return `<div class="meta">${esc(meta)}</div>${esc(texte || d.desc).replace(/\r?\n/g, "<br>")}`;
 }
 function remplirDescription(id) {
   const montrer = d => {
     if (ouverte !== id || !$("#desc")) return;
-    $("#desc").innerHTML = d ? htmlDesc(d)
-      : '<div class="note">Texte indisponible pour l\'instant (connexion ?). Touche « Agrandir pour lire » pour lire la carte.</div>';
+    if (!d) {
+      $("#desc").innerHTML = '<div class="note">Texte indisponible pour l\'instant (connexion ?). Touche « Agrandir pour lire » pour lire la carte.</div>';
+      return;
+    }
+    const trad = tradAffichee.has(id) ? tradCache.get(id) : "";
+    const barre = !trad && !ressembleAnglais(d.desc) ? ""
+      : trad ? `<div class="note">Traduction automatique, approximative (les termes de jeu peuvent différer des cartes officielles).
+               <button class="lien" id="btn-trad">Voir l'original</button></div>`
+      : `<div style="margin-top:8px"><button class="lien" id="btn-trad">🌐 Traduire en français</button>
+           ${tradErreur.has(id) ? `<div class="note">${esc(tradErreur.get(id))}</div>` : ""}</div>`;
+    $("#desc").innerHTML = htmlDesc(d, trad) + barre;
   };
   if (descCache.has(id)) return montrer(descCache.get(id));
   $("#desc").innerHTML = '<div class="note">Chargement du texte de la carte…</div>';
   chargerDescription(id).then(montrer);
+}
+
+// ───────────── Traduction automatique du texte d'une carte (anglais → français) ─────────────
+// Service gratuit MyMemory : appelé seulement quand on touche « Traduire », texte découpé en morceaux de < 450 caractères.
+const API_TRAD = "https://api.mymemory.translated.net/get";
+const tradCache = new Map(), tradAffichee = new Set(), tradErreur = new Map();
+try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem("ygo_trad") || "{}"))) tradCache.set(k, v); } catch (e) {}
+const sauverTrad = () => { try { localStorage.setItem("ygo_trad", JSON.stringify(Object.fromEntries([...tradCache].slice(-200)))); } catch (e) {} };
+function ressembleAnglais(t) {
+  const en = (t.match(/\b(the|you|your|this|card|of|to|and|is|if)\b/gi) || []).length;
+  const fr = (t.match(/\b(le|la|les|vous|votre|une|des|du|carte|est|si|pour)\b/gi) || []).length;
+  return en > fr;
+}
+function decouper(ligne) {
+  const morceaux = []; let cur = "";
+  for (const phrase of ligne.split(/(?<=[.!?;:])\s+/)) {
+    if (cur && (cur + " " + phrase).length > 450) { morceaux.push(cur); cur = ""; }
+    cur = cur ? cur + " " + phrase : phrase;
+    while (cur.length > 450) { morceaux.push(cur.slice(0, 450)); cur = cur.slice(450); }
+  }
+  if (cur) morceaux.push(cur);
+  return morceaux;
+}
+async function traduireMorceau(m) {
+  const r = await fetch(`${API_TRAD}?q=${encodeURIComponent(m)}&langpair=en|fr`);
+  if (!r.ok) throw new Error("Service de traduction indisponible pour l'instant.");
+  const j = await r.json(), t = j.responseData && j.responseData.translatedText;
+  if (Number(j.responseStatus) !== 200 || !t || /MYMEMORY WARNING/i.test(t))
+    throw new Error("Limite gratuite du service atteinte pour aujourd'hui, réessaie demain.");
+  return new DOMParser().parseFromString(t, "text/html").documentElement.textContent;
+}
+async function traduireTexte(texte) {
+  const sortie = [];
+  for (const ligne of texte.split(/\r?\n/)) {
+    if (!ligne.trim()) { sortie.push(""); continue; }
+    sortie.push((await Promise.all(decouper(ligne).map(traduireMorceau))).join(" "));
+  }
+  return sortie.join("\n");
+}
+async function basculerTraduction(id) {
+  if (tradAffichee.has(id)) { tradAffichee.delete(id); return remplirDescription(id); }
+  const d = descCache.get(id); if (!d) return;
+  if (!tradCache.has(id)) {
+    tradErreur.delete(id);
+    const b = $("#btn-trad"); if (b) { b.disabled = true; b.textContent = "Traduction en cours…"; }
+    try { tradCache.set(id, await traduireTexte(d.desc)); sauverTrad(); }
+    catch (e) {
+      tradErreur.set(id, e instanceof TypeError ? "Pas de connexion au service de traduction." : e.message);
+      if (ouverte === id) remplirDescription(id);
+      return;
+    }
+  }
+  tradAffichee.add(id);
+  if (ouverte === id) remplirDescription(id);
 }
 
 // Carte inclinable : au doigt (ou à la souris), avec reflet brillant qui suit
@@ -824,6 +887,7 @@ document.addEventListener("click", e => {
   }
   if (t.id === "x") return fermer();
   if (t.id === "btn-zoom") return ouvrirZoom();
+  if (t.id === "btn-trad") return basculerTraduction(ouverte);
   if (t.id === "zoom-x") return fermerZoom();
   if (t.dataset.ver !== undefined) { versionSel = t.dataset.ver; return dessinerFiche(); }
   if (t.dataset.s) { sourceIdx = +t.dataset.s; return dessinerFiche(); }
