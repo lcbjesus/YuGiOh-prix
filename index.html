@@ -445,66 +445,120 @@ function parNom(lignes) {
 }
 
 // Analyse une image. cadre = true : image déjà recadrée sur la carte (caméra en direct).
-// Le code est écrit en minuscule juste sous l'illustration : une bande trop large l'englobe
-// dans le dessin et il n'est plus lu. On essaie donc plusieurs bandes étroites, une par une,
-// et on s'arrête dès qu'un code correspond à une vraie carte.
+// Le numéro à 8 chiffres imprimé en bas à gauche de la carte (ex. 06560411) est l'identifiant
+// de la carte dans la base : c'est le repère le plus fiable (texte noir sur fond clair).
+function idsDansTexte(txt) {
+  const out = [];
+  for (const longueur of [8, 7]) {
+    for (const m of txt.matchAll(/\d{7,}/g)) {
+      const t = m[0];
+      for (let i = 0; i + longueur <= t.length; i++) {
+        const id = String(parseInt(t.slice(i, i + longueur), 10));
+        if (byId.has(id) && !out.includes(id)) out.push(id);
+      }
+    }
+    if (out.length) break;     // si on a trouvé avec 8 chiffres, inutile d'essayer 7
+  }
+  return out;
+}
+
+// Code lu à moitié (ex. "MS-94" au lieu de "MAMS-94") : même numéro, début de code proche
+const estSousSuite = (p, q) => { let i = 0; for (const ch of q) if (ch === p[i]) i++; return i === p.length; };
+function parCodeFlou(codes) {
+  const trouves = new Map();
+  for (const k of codes.slice(0, 8)) {
+    const [p, nb] = k.split("-");
+    for (const [cle, ids] of setIndex) {
+      const [q, n2] = cle.split("-");
+      if (n2 !== nb || q === p) continue;
+      const d = lev(p, q);
+      if (d <= 1 || (p.length >= 2 && q.length - p.length <= 2 && estSousSuite(p, q)))
+        for (const id of ids) if (!trouves.has(id) || trouves.get(id) > d) trouves.set(id, d);
+    }
+  }
+  return [...trouves].sort((x, y) => x[1] - y[1]).slice(0, 4).map(([id]) => byId.get(id)).filter(Boolean);
+}
+
+// Ordre de recherche : 1) le numéro de bas de carte, 2) le code de set sous l'illustration,
+// 3) le nom. On s'arrête dès qu'une carte est formellement identifiée.
 async function analyser(img, cadre) {
-  const textes = []; let codes = [];
-  const ajouter = (txt) => {
+  const textes = []; const codes = []; const ids = [];
+  const ajouter = txt => {
     textes.push(txt);
     for (const k of codesDansTexte(txt)) if (!codes.includes(k)) codes.push(k);
-    return parCode(codes).length > 0;
+    for (const id of idsDansTexte(txt)) if (!ids.includes(id)) ids.push(id);
   };
-  let trouve = false;
-  if (cadre) {
-    // Image recadrée sur la carte (caméra en direct) : le nom est en haut, le code sous le dessin
-    msgScan("Lecture du nom…");
-    textes.push(await ocr(recadrer(img, 0.04, 0.02, 0.82, 0.12, 1000), 7));
-    msgScan("Lecture du code…");
-    for (const [y0, y1] of [[0.65, 0.71], [0.64, 0.70], [0.66, 0.72], [0.63, 0.69], [0.67, 0.73]]) {
-      if (trouve = ajouter(await ocr(recadrer(img, 0.40, y0, 1, y1, 1100), 7, CODE_CHARS))) break;
-    }
-    if (!trouve) for (const [y0, y1] of [[0.65, 0.71], [0.62, 0.68]]) {
-      if (trouve = ajouter(await ocr(recadrer(img, 0, y0, 1, y1, 1100), 7, CODE_CHARS))) break;
-    }
-  }
-  if (!cadre || !trouve) {
-    // Lecture de toute l'image (surtout utile pour le nom)
-    msgScan("Lecture de la carte…");
-    trouve = ajouter(await ocr(recadrer(img, 0, 0, 1, 1, Math.min(1800, Math.max(900, img.width))), 3));
-  }
-  if (!cadre && !trouve) {
-    // Photo non recadrée : on balaie l'image par bandes horizontales à la recherche du code
-    msgScan("Recherche du code sur la photo…");
-    // (réglages choisis après essais : bandes fines et rapprochées, car le code est minuscule)
-    for (const [haut, pas, mode] of [[0.05, 0.015, 7], [0.07, 0.02, 6]])
-      for (let y = 0.30; y < 0.92 && !trouve; y += pas)
-        trouve = ajouter(await ocr(recadrer(img, 0, y, 1, Math.min(1, y + haut), 1400), mode, CODE_CHARS));
-  }
+  const identifiee = () => ids.length > 0 || parCode(codes).length > 0;
   const lignesDe = () => textes.join("\n").split("\n").map(s => s.trim()).filter(s => s.length >= 4);
-  if (!cadre && !parCode(codes).length && !parNom(lignesDe().slice(0, 60)).length) {
-    // Toujours rien : on cherche le NOM de la carte en balayant le haut de la photo
-    msgScan("Recherche du nom sur la photo…");
-    for (let y = 0; y < 0.45; y += 0.025) {
-      textes.push(await ocr(recadrer(img, 0, y, 1, Math.min(1, y + 0.09), 1100), 7));
-      if (parNom(lignesDe().slice(0, 60)).length) break;
+  const chiffres = "0123456789";
+
+  // 1) Numéro de bas de carte (en bas à gauche).
+  // Réglage choisi après essais sur une vraie carte : des bandes hautes (14 %) lues en
+  // « plusieurs lignes » tolèrent bien mieux un cadrage approximatif que des bandes fines.
+  msgScan("Lecture du numéro de la carte…");
+  const bandeNumero = async (y, x1) =>
+    ajouter(await ocr(recadrer(img, 0, y, x1, Math.min(1, y + 0.14), 1100), 6, chiffres));
+  if (cadre) {
+    for (const y of [0.82, 0.86, 0.78, 0.74]) { await bandeNumero(y, 0.6); if (ids.length) break; }
+  }
+  // balayage plus large : la carte ne remplit pas toujours le cadre ou la photo
+  for (let y = cadre ? 0.50 : 0.30; y < 0.90 && !ids.length; y += 0.03) await bandeNumero(y, 1);
+
+  // 2) Code de set sous l'illustration
+  if (!identifiee()) {
+    if (cadre) {
+      msgScan("Lecture du code…");
+      for (const [y0, y1] of [[0.65, 0.71], [0.64, 0.70], [0.66, 0.72], [0.63, 0.69], [0.67, 0.73]]) {
+        ajouter(await ocr(recadrer(img, 0.40, y0, 1, y1, 1100), 7, CODE_CHARS));
+        if (identifiee()) break;
+      }
+      // la carte ne remplit pas toujours le cadre : on balaie une zone plus large
+      for (let y = 0.50; y < 0.88 && !identifiee(); y += 0.015)
+        ajouter(await ocr(recadrer(img, 0.30, y, 1, y + 0.05, 1100), 7, CODE_CHARS));
+    } else {
+      msgScan("Recherche du code sur la photo…");
+      for (const [haut, pas, mode] of [[0.05, 0.015, 7], [0.07, 0.02, 6]])
+        for (let y = 0.30; y < 0.92 && !identifiee(); y += pas)
+          ajouter(await ocr(recadrer(img, 0, y, 1, Math.min(1, y + haut), 1400), mode, CODE_CHARS));
     }
   }
+
+  // 3) Nom de la carte
+  if (!identifiee()) {
+    msgScan("Lecture du nom…");
+    if (cadre) ajouter(await ocr(recadrer(img, 0.04, 0.02, 0.82, 0.12, 1000), 7));
+    ajouter(await ocr(recadrer(img, 0, 0, 1, 1, Math.min(1800, Math.max(900, img.width))), 3));
+    if (!cadre && !parNom(lignesDe().slice(0, 60)).length) {
+      for (let y = 0; y < 0.45; y += 0.025) {
+        ajouter(await ocr(recadrer(img, 0, y, 1, Math.min(1, y + 0.09), 1100), 7));
+        if (parNom(lignesDe().slice(0, 60)).length) break;
+      }
+    }
+  }
+
+  const parId = ids.map(id => byId.get(id)).filter(Boolean);
+  const exact = parCode(codes);
   const lignes = lignesDe();
-  return { textes, codes, lignes, parCode: parCode(codes), parNom: parNom(lignes.slice(0, 60)) };
+  return { textes, codes, ids, lignes, parId, parCode: exact,
+    flou: parId.length || exact.length ? [] : parCodeFlou(codes),
+    parNom: parId.length || exact.length ? [] : parNom(lignes.slice(0, 60)) };
 }
 
 function afficherScan() {
   const z = $("#scan-out");
   if (!dernierScan) { z.innerHTML = ""; return; }
-  const { codes, textes, parCode: a, parNom: b0 } = dernierScan;
-  const b = b0.filter(c => !a.includes(c));
+  const { codes, textes, ids = [], parId = [], parCode: exact = [], flou = [], parNom: noms = [] } = dernierScan;
+  const vus = new Set(parId);
+  const sans = liste => liste.filter(c => !vus.has(c) && vus.add(c));
+  const e = sans(exact), f = sans(flou), n = sans(noms);
   const bloc = (titre, liste) => liste.length ? `<h3>${titre}</h3>` + liste.map(c => ligneCarte(c, "search")).join("") : "";
-  const vide = !a.length && !b.length;
+  const vide = !parId.length && !e.length && !f.length && !n.length;
   z.innerHTML =
     (vide ? `<div class="empty">Carte non reconnue.<br>Réessaie avec plus de lumière, sans reflet, ou tape le code ci-dessous.</div>` : "")
-    + bloc(`Trouvée grâce au code ${esc(codes.filter(k => parCode([k]).length).join(", "))}`, a)
-    + bloc(a.length ? "Autres cartes au nom proche" : "Cartes au nom proche", b)
+    + bloc(`Trouvée grâce au numéro ${esc(ids.join(", "))}`, parId)
+    + bloc(`Trouvée grâce au code ${esc(codes.filter(k => parCode([k]).length).join(", "))}`, e)
+    + bloc(`Code lu en partie (${esc(codes.slice(0, 3).join(", "))}) : est-ce l'une de ces cartes ?`, f)
+    + bloc(parId.length || e.length ? "Autres cartes au nom proche" : "Cartes au nom proche", n)
     + `<div class="codebox"><input id="code-man" placeholder="Code de la carte (ex : LOB-EN005)" autocapitalize="characters">
          <button id="btn-code">Chercher</button></div>`
     + `<details><summary>Texte lu par l'appli (utile pour la mettre au point)</summary>
@@ -517,7 +571,7 @@ async function lancer(fabriquerImage, cadre) {
   try {
     const img = await fabriquerImage();
     dernierScan = await analyser(img, cadre);
-    msgScan(dernierScan.parCode.length || dernierScan.parNom.length
+    msgScan(dernierScan.parId.length || dernierScan.parCode.length || dernierScan.flou.length || dernierScan.parNom.length
       ? "Appuie sur « + » pour ajouter, ou sur la carte pour voir sa fiche."
       : "Rien de reconnu. Réessaie !");
     afficherScan();
@@ -569,7 +623,7 @@ document.addEventListener("click", e => {
   if (t.id === "btn-photo") return $("#photo").click();
   if (t.id === "btn-code") {
     const k = cleSet($("#code-man").value);
-    dernierScan = { codes: k ? [k] : [], textes: ["(code tapé à la main)"], parCode: k ? parCode([k]) : [], parNom: [] };
+    dernierScan = { codes: k ? [k] : [], ids: [], textes: ["(code tapé à la main)"], parId: [], parCode: k ? parCode([k]) : [], flou: [], parNom: [] };
     if (!k) msgScan("Code invalide. Exemple : LOB-EN005");
     return afficherScan();
   }
